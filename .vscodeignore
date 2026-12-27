@@ -4,6 +4,9 @@
 .github/**
 node_modules/**
 src/**
+shared/**
+scripts/**
+test/**
 pic/**
 *.vsix
 *.ts
@@ -14,3 +17,4 @@ DEV_GUIDE.md
 .gitignore
 .git/**
 agent-transcripts/**
+studio/**

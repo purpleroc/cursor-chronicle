@@ -8,7 +8,7 @@ const production = process.argv.includes("--production");
 const config = {
   entryPoints: ["src/extension.ts"],
   bundle: true,
-  external: ["vscode"],
+  external: ["vscode", "node:sqlite"],
   platform: "node",
   format: "cjs",
   outfile: "dist/extension.js",

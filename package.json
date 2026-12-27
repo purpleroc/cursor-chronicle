@@ -2,7 +2,7 @@
   "name": "cursor-chronicle-sync",
   "displayName": "Cursor Chronicle Sync",
   "description": "Backup Cursor AI conversations & Skills to GitHub. Markdown export, incremental sync, Skills management and Remote-SSH support. 将 Cursor AI 对话与自定义 Skills 自动备份到 GitHub，支持 Markdown 导出、增量同步、Skills 安装管理和 Remote-SSH 环境。",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "publisher": "purpleroc",
   "repository": {
     "type": "git",
@@ -48,26 +48,19 @@
     "views": {
       "cursorChronicle": [
         {
-          "id": "cursorChronicle.welcome",
-          "name": "Setup",
-          "when": "!cursorChronicle.configured"
-        },
-        {
           "id": "cursorChronicle.conversations",
-          "name": "Conversations",
-          "when": "cursorChronicle.configured"
+          "name": "Conversations"
         },
         {
           "id": "cursorChronicle.skills",
-          "name": "Skills",
-          "when": "cursorChronicle.configured"
+          "name": "Skills"
         }
       ]
     },
     "viewsWelcome": [
       {
-        "view": "cursorChronicle.welcome",
-        "contents": "Welcome to Cursor Chronicle!\n\nSync your AI conversations and skills to GitHub.\n\n[Configure GitHub](command:cursorChronicle.openSettings)\n\nSet up your GitHub token and repository to get started."
+        "view": "cursorChronicle.conversations",
+        "contents": "尚未收集对话。点击下方直接本地收集（无需 GitHub），或配置 GitHub 开启多机安全同步。\n\n[本地收集对话](command:cursorChronicle.collectToLocal)\n[配置 GitHub 同步](command:cursorChronicle.openSettings)\n[打开 Chronicle Studio](command:cursorChronicle.openStudio)"
       }
     ],
     "commands": [
@@ -152,6 +145,18 @@
         "title": "Import Skill from MD",
         "category": "Chronicle",
         "icon": "$(add)"
+      },
+      {
+        "command": "cursorChronicle.deduplicateConversations",
+        "title": "Deduplicate Local Conversations",
+        "category": "Chronicle",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "cursorChronicle.openStudio",
+        "title": "Open Chronicle Studio",
+        "category": "Chronicle",
+        "icon": "$(dashboard)"
       }
     ],
     "menus": {
@@ -167,19 +172,24 @@
           "group": "navigation@2"
         },
         {
-          "command": "cursorChronicle.importConversation",
+          "command": "cursorChronicle.openStudio",
           "when": "view == cursorChronicle.conversations",
           "group": "navigation@3"
         },
         {
-          "command": "cursorChronicle.refreshConversations",
+          "command": "cursorChronicle.importConversation",
           "when": "view == cursorChronicle.conversations",
           "group": "navigation@4"
         },
         {
-          "command": "cursorChronicle.openSettings",
-          "when": "view == cursorChronicle.conversations || view == cursorChronicle.skills || view == cursorChronicle.welcome",
+          "command": "cursorChronicle.refreshConversations",
+          "when": "view == cursorChronicle.conversations",
           "group": "navigation@5"
+        },
+        {
+          "command": "cursorChronicle.openSettings",
+          "when": "view == cursorChronicle.conversations || view == cursorChronicle.skills",
+          "group": "navigation@6"
         },
         {
           "command": "cursorChronicle.importSkill",
@@ -194,7 +204,7 @@
         {
           "command": "cursorChronicle.manageSkills",
           "when": "view == cursorChronicle.skills",
-          "group": "navigation@6"
+          "group": "navigation@5"
         }
       ],
       "view/item/context": [
@@ -271,6 +281,16 @@
           "default": true,
           "description": "Include skills in sync."
         },
+        "cursorChronicle.sync.redactSecrets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mask common API keys, PATs, private keys, and Bearer tokens before writing Markdown."
+        },
+        "cursorChronicle.studio.port": {
+          "type": "number",
+          "default": 4189,
+          "description": "Local Chronicle Studio HTTP port (127.0.0.1)."
+        },
         "cursorChronicle.export.localPath": {
           "type": "string",
           "default": ".cursor-chronicle/exports",
@@ -302,12 +322,20 @@
     }
   },
   "scripts": {
-    "build": "node esbuild.config.cjs",
-    "build:prod": "node esbuild.config.cjs --production",
+    "sync:contract": "node scripts/sync-contract.mjs",
+    "check:contract": "node scripts/sync-contract.mjs --check",
+    "build": "npm run sync:contract && node esbuild.config.cjs",
+    "build:prod": "npm run sync:contract && node esbuild.config.cjs --production",
     "watch": "node esbuild.config.cjs --watch",
     "typecheck": "tsc --noEmit",
+    "typecheck:all": "npm run check:contract && npm run typecheck && npm --prefix studio run typecheck",
+    "test": "node --test test/*.test.mjs",
     "clean": "rm -rf dist",
-    "release": "npm run typecheck && npm run clean && npm run build:prod && npx @vscode/vsce@2.32.0 package"
+    "release": "npm run check:contract && npm run typecheck && npm run test && npm run clean && npm run build:prod && npx @vscode/vsce@2.32.0 package",
+    "studio:dev": "npm --prefix studio run dev",
+    "studio:build": "npm run sync:contract && npm --prefix studio run build",
+    "studio:start": "npm --prefix studio run start",
+    "studio:typecheck": "npm --prefix studio run typecheck"
   },
   "keywords": [
     "cursor",

@@ -24,14 +24,14 @@ export class SkillsInstaller {
     if (!skillName) {
       throw new Error("未指定 skill 名称。");
     }
-    if (!(await this.localStore.syncedSkillExists(remoteSkillDir))) {
+    if (!(await this.localStore.skills.syncedSkillExists(remoteSkillDir))) {
       throw new Error(`未找到 skill 文件：${remoteSkillDir}。请先同步 GitHub。`);
     }
 
     if (target === "user") {
       return this.installLocal(remoteSkillDir, skillName);
     }
-    const files = await this.localStore.readSyncedSkillFiles(remoteSkillDir);
+    const files = await this.localStore.skills.readSyncedSkillFiles(remoteSkillDir);
     if (files.length === 0) {
       throw new Error(`未找到 skill 文件：${remoteSkillDir}。请先同步 GitHub。`);
     }
@@ -49,10 +49,18 @@ export class SkillsInstaller {
       await fs.rm(dir, { recursive: true, force: true });
     } else if (target === "remote-user") {
       const uri = this.remoteUserSkillUri(destName);
-      try { await vscode.workspace.fs.delete(uri, { recursive: true }); } catch { /* already gone */ }
+      try {
+        await vscode.workspace.fs.delete(uri, { recursive: true });
+      } catch {
+        /* already gone */
+      }
     } else {
       const uri = this.projectSkillUri(destName);
-      try { await vscode.workspace.fs.delete(uri, { recursive: true }); } catch { /* already gone */ }
+      try {
+        await vscode.workspace.fs.delete(uri, { recursive: true });
+      } catch {
+        /* already gone */
+      }
     }
   }
 
@@ -61,8 +69,10 @@ export class SkillsInstaller {
       const root = path.join(getUserHome(), ".cursor", "skills");
       try {
         const entries = await fs.readdir(root, { withFileTypes: true });
-        return new Set(entries.filter(e => e.isDirectory()).map(e => e.name));
-      } catch { return new Set(); }
+        return new Set(entries.filter((e) => e.isDirectory()).map((e) => e.name));
+      } catch {
+        return new Set();
+      }
     }
 
     if (target === "remote-user") {
@@ -70,21 +80,29 @@ export class SkillsInstaller {
       const uri = vscode.Uri.joinPath(this.remoteHomeUri, ".cursor", "skills");
       try {
         const entries = await vscode.workspace.fs.readDirectory(uri);
-        return new Set(entries.filter(([, t]) => t === vscode.FileType.Directory).map(([n]) => n));
-      } catch { return new Set(); }
+        return new Set(
+          entries.filter(([, t]) => t === vscode.FileType.Directory).map(([n]) => n)
+        );
+      } catch {
+        return new Set();
+      }
     }
 
     const folder = vscode.workspace.workspaceFolders?.[0];
-    if (!folder) { return new Set(); }
+    if (!folder) return new Set();
     const uri = vscode.Uri.joinPath(folder.uri, ".cursor", "skills");
     try {
       const entries = await vscode.workspace.fs.readDirectory(uri);
-      return new Set(entries.filter(([, t]) => t === vscode.FileType.Directory).map(([n]) => n));
-    } catch { return new Set(); }
+      return new Set(
+        entries.filter(([, t]) => t === vscode.FileType.Directory).map(([n]) => n)
+      );
+    } catch {
+      return new Set();
+    }
   }
 
   private async installLocal(remoteSkillDir: string, skillName: string): Promise<string> {
-    const srcDir = this.localStore.syncedSkillDir(remoteSkillDir);
+    const srcDir = this.localStore.skills.syncedSkillDir(remoteSkillDir);
     const skillDir = path.join(getUserHome(), ".cursor", "skills", skillName);
     await fs.mkdir(path.dirname(skillDir), { recursive: true });
     await fs.rm(skillDir, { recursive: true, force: true });
@@ -97,7 +115,11 @@ export class SkillsInstaller {
     files: Array<{ relativePath: string; content: Uint8Array }>
   ): Promise<string> {
     const baseUri = this.remoteUserSkillUri(skillName);
-    try { await vscode.workspace.fs.delete(baseUri, { recursive: true }); } catch { /* first install */ }
+    try {
+      await vscode.workspace.fs.delete(baseUri, { recursive: true });
+    } catch {
+      /* first install */
+    }
     for (const file of files) {
       const fileUri = vscode.Uri.joinPath(baseUri, file.relativePath);
       await vscode.workspace.fs.writeFile(fileUri, file.content);
@@ -110,7 +132,11 @@ export class SkillsInstaller {
     files: Array<{ relativePath: string; content: Uint8Array }>
   ): Promise<string> {
     const baseUri = this.projectSkillUri(skillName);
-    try { await vscode.workspace.fs.delete(baseUri, { recursive: true }); } catch { /* first install */ }
+    try {
+      await vscode.workspace.fs.delete(baseUri, { recursive: true });
+    } catch {
+      /* first install */
+    }
     for (const file of files) {
       const fileUri = vscode.Uri.joinPath(baseUri, file.relativePath);
       await vscode.workspace.fs.writeFile(fileUri, file.content);
@@ -127,7 +153,9 @@ export class SkillsInstaller {
 
   private projectSkillUri(skillName: string): vscode.Uri {
     const folder = vscode.workspace.workspaceFolders?.[0];
-    if (!folder) { throw new Error("当前没有打开项目，无法操作项目级 Skill。"); }
+    if (!folder) {
+      throw new Error("当前没有打开项目，无法操作项目级 Skill。");
+    }
     return vscode.Uri.joinPath(folder.uri, ".cursor", "skills", skillName);
   }
 }

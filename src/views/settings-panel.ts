@@ -1,5 +1,8 @@
+import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
-import { logDebug, logError, logInfo, logWarn } from "../utils/logger";
+import { validateGitHubToken } from "../services/github-validator";
+import { logDebug, logError, logWarn } from "../utils/logger";
+import { SETTINGS_I18N, tr, type Lang } from "./settings-i18n";
 
 export interface SettingsPayload {
   localProjectPath: string;
@@ -11,88 +14,7 @@ export interface SettingsPayload {
   intervalMinutes: number;
   syncConversations: boolean;
   syncSkills: boolean;
-}
-
-type TokenType = "classic" | "fine-grained" | "unknown";
-type Lang = "zh-CN" | "en";
-
-const i18n: Record<Lang, Record<string, string>> = {
-  "zh-CN": {
-    headerTitle: "Cursor Chronicle",
-    headerDesc: "将对话记录和 Skills 自动备份到 GitHub 仓库",
-    localStorageStep: "本地存储",
-    localPathLabel: "Chronicle 本地目录",
-    localPathHint: '对话记录和 Skills 镜像的本地存储路径。支持 <b>~</b> 展开为用户目录。修改后需重新收集。',
-    githubStep: "GitHub 连接",
-    connected: "已连接",
-    notConnected: "未连接",
-    tokenLabel: "Personal Access Token",
-    testBtn: "验证",
-    tokenHint: '验证时会自动识别 Token 类型。Classic Token: 适合自动创建仓库（需 <b>repo</b>）。Fine-grained Token: 适合最小权限（需 <b>Contents: Read and Write</b>，并授予目标仓库权限）。<br/>创建入口: https://github.com/settings/tokens (Classic) / https://github.com/settings/personal-access-tokens/new (Fine-grained)',
-    repoLabel: "目标仓库 (owner/repo)",
-    branchLabel: "同步分支",
-    branchHint: "验证 Token 后自动加载远程分支列表。保存时自动切换到所选分支。",
-    createRepoLabel: "自动创建仓库",
-    visibilityLabel: "仓库可见性",
-    syncStep: "同步配置",
-    autoSyncLabel: "自动同步",
-    autoSyncDesc: "按设定间隔自动将数据同步到 GitHub",
-    intervalLabel: "同步间隔",
-    scopeLabel: "同步范围",
-    scopeConvLabel: "对话记录",
-    scopeConvDesc: "AI Conversations",
-    scopeSkillLabel: "Skills",
-    scopeSkillDesc: "Custom Agent Skills",
-    saveBtn: "保存设置",
-    savedMsg: "设置已保存！",
-    testing: "验证中...",
-    tokenMissing: "请先输入新 Token",
-    repoFormatError: "目标仓库格式必须是 owner/repo",
-    min5: "5 分钟",
-    min10: "10 分钟",
-    min30: "30 分钟",
-    min60: "60 分钟",
-  },
-  en: {
-    headerTitle: "Cursor Chronicle",
-    headerDesc: "Auto-backup conversations and Skills to GitHub",
-    localStorageStep: "Local Storage",
-    localPathLabel: "Chronicle Local Directory",
-    localPathHint: 'Local storage path for conversations and Skills mirror. Supports <b>~</b> expansion. Re-collect after changing.',
-    githubStep: "GitHub Connection",
-    connected: "Connected",
-    notConnected: "Not Connected",
-    tokenLabel: "Personal Access Token",
-    testBtn: "Verify",
-    tokenHint: 'Token type is auto-detected. Classic Token: suitable for auto-creating repos (needs <b>repo</b> scope). Fine-grained Token: least privilege (needs <b>Contents: Read and Write</b>).<br/>Create: https://github.com/settings/tokens (Classic) / https://github.com/settings/personal-access-tokens/new (Fine-grained)',
-    repoLabel: "Target Repository (owner/repo)",
-    branchLabel: "Sync Branch",
-    branchHint: "Remote branches load after token verification. Saving will auto-switch to the selected branch.",
-    createRepoLabel: "Auto-create repository",
-    visibilityLabel: "Repository Visibility",
-    syncStep: "Sync Settings",
-    autoSyncLabel: "Auto Sync",
-    autoSyncDesc: "Automatically sync data to GitHub at set intervals",
-    intervalLabel: "Sync Interval",
-    scopeLabel: "Sync Scope",
-    scopeConvLabel: "Conversations",
-    scopeConvDesc: "AI Conversations",
-    scopeSkillLabel: "Skills",
-    scopeSkillDesc: "Custom Agent Skills",
-    saveBtn: "Save Settings",
-    savedMsg: "Settings saved!",
-    testing: "Verifying...",
-    tokenMissing: "Please enter a new Token first",
-    repoFormatError: "Repository format must be owner/repo",
-    min5: "5 min",
-    min10: "10 min",
-    min30: "30 min",
-    min60: "60 min",
-  },
-};
-
-function t(lang: Lang, key: string): string {
-  return i18n[lang]?.[key] ?? i18n["en"][key] ?? key;
+  redactSecrets: boolean;
 }
 
 function escapeHtml(text: string): string {
@@ -104,24 +26,14 @@ function escapeHtml(text: string): string {
     .replace(/'/g, "&#039;");
 }
 
-function detectTokenType(token: string): TokenType {
-  if (token.startsWith("github_pat_")) return "fine-grained";
-  if (token.startsWith("ghp_")) return "classic";
-  return "unknown";
-}
-
-async function withTimeout<T>(p: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  return await Promise.race<T>([
-    p,
-    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(message)), timeoutMs)),
-  ]);
+function getNonce(): string {
+  return randomBytes(16).toString("hex");
 }
 
 export class SettingsPanel {
   private panel: vscode.WebviewPanel | undefined;
 
   constructor(
-    private readonly context: vscode.ExtensionContext,
     private readonly onSave: (payload: SettingsPayload, token?: string) => Promise<void>,
     private readonly onLanguageChange?: (lang: Lang) => void
   ) {}
@@ -155,199 +67,52 @@ export class SettingsPanel {
           return;
         }
         if (message.type === "langChange") {
-          const newLang = message.lang === "en" ? "en" : "zh-CN";
-          await vscode.workspace.getConfiguration("cursorChronicle").update("language", newLang, vscode.ConfigurationTarget.Global);
+          const newLang: Lang = message.lang === "en" ? "en" : "zh-CN";
+          await vscode.workspace
+            .getConfiguration("cursorChronicle")
+            .update("language", newLang, vscode.ConfigurationTarget.Global);
           this.onLanguageChange?.(newLang);
           return;
         }
         if (message.type === "save") {
           const rawToken = message.token as string | undefined;
           const isPlaceholder = rawToken === "__MASKED__";
-          await this.onSave(message.payload as SettingsPayload, isPlaceholder ? undefined : rawToken);
+          await this.onSave(
+            message.payload as SettingsPayload,
+            isPlaceholder ? undefined : rawToken
+          );
           this.panel?.webview.postMessage({ type: "saved" });
           return;
         }
         if (message.type !== "testToken") return;
-        const start = Date.now();
 
-        const rawToken = message.token as string;
-        const payload = (message.payload as Partial<SettingsPayload> | undefined) ?? {};
-        const createRepoIfMissing = Boolean(payload.createRepoIfMissing);
-        const repository = String(payload.repository ?? "").trim();
-        const visibility = payload.visibility === "public" ? "public" : "private";
-        logInfo(`SettingsPanel.testToken: start repository="${repository}" createRepo=${createRepoIfMissing}`);
-
+        const rawToken = String(message.token ?? "");
+        const msgLang: Lang = message.lang === "en" ? "en" : "zh-CN";
         if (!rawToken || rawToken === "__MASKED__") {
           logWarn("SettingsPanel.testToken: missing new token");
-          this.panel?.webview.postMessage({ type: "testResult", ok: false, msg: t(message.lang ?? "zh-CN", "tokenMissing") });
+          this.panel?.webview.postMessage({
+            type: "testResult",
+            ok: false,
+            msg: tr(msgLang, "tokenMissing"),
+          });
           return;
         }
 
-        const { Octokit } = await import("@octokit/rest");
-        const octokit = new Octokit({ auth: rawToken });
-        logDebug("SettingsPanel.testToken: Octokit initialized");
-        const user = await withTimeout(
-          octokit.users.getAuthenticated(),
-          15_000,
-          "验证超时（15s），请检查网络后重试"
-        );
-        logInfo(`SettingsPanel.testToken: authenticated user=${user.data.login}`);
-
-        const tokenType = detectTokenType(rawToken);
-        const tokenTypeLabel = tokenType === "classic"
-          ? "Classic Token"
-          : tokenType === "fine-grained"
-            ? "Fine-grained Token"
-            : "Unknown";
-        let warning: string | undefined;
-        let messageText = `✓ ${user.data.login} | ${tokenTypeLabel}`;
-        let branches: string[] = [];
-
-        if (repository) {
-          const [owner, repo] = repository.split("/");
-          if (!owner || !repo) {
-            logWarn(`SettingsPanel.testToken: invalid repository format "${repository}"`);
-            this.panel?.webview.postMessage({ type: "testResult", ok: false, msg: t(message.lang ?? "zh-CN", "repoFormatError") });
-            return;
-          }
-          try {
-            logDebug(`SettingsPanel.testToken: checking repo permission ${owner}/${repo}`);
-            const repoInfo = await withTimeout(
-              octokit.repos.get({ owner, repo }),
-              15_000,
-              "仓库权限检查超时（15s）"
-            );
-            const perms = repoInfo.data.permissions;
-            const canPush = Boolean(perms?.push || perms?.admin || perms?.maintain);
-            if (!canPush) {
-              const permText = perms
-                ? [perms.admin ? "admin" : "", perms.maintain ? "maintain" : "", perms.push ? "push" : "", perms.triage ? "triage" : "", perms.pull ? "pull" : ""].filter(Boolean).join(", ")
-                : "unknown";
-              logWarn(`SettingsPanel.testToken: no write permission for ${owner}/${repo} perms=${permText}`);
-              this.panel?.webview.postMessage({
-                type: "testResult", ok: false,
-                msg: `验证失败: 对目标仓库 ${owner}/${repo} 没有写权限（当前权限: ${permText}）`
-              });
-              return;
-            }
-            logInfo(`SettingsPanel.testToken: repo write permission OK for ${owner}/${repo}`);
-            messageText += ` | Repo OK (${owner}/${repo})`;
-
-            try {
-              const branchList = await withTimeout(
-                octokit.repos.listBranches({ owner, repo, per_page: 100 }),
-                15_000,
-                "获取分支列表超时（15s）"
-              );
-              branches = branchList.data.map((b) => b.name);
-              logDebug(`SettingsPanel.testToken: listBranches returned ${branches.length} branches: ${branches.join(", ")}`);
-            } catch (branchErr) {
-              logWarn(`SettingsPanel.testToken: listBranches failed, trying git refs fallback: ${branchErr instanceof Error ? branchErr.message : branchErr}`);
-              try {
-                const refs = await withTimeout(
-                  octokit.git.listMatchingRefs({ owner, repo, ref: "heads/" }),
-                  15_000,
-                  "获取分支引用超时（15s）"
-                );
-                branches = refs.data.map((r) => r.ref.replace("refs/heads/", ""));
-                logDebug(`SettingsPanel.testToken: git refs fallback returned ${branches.length} branches: ${branches.join(", ")}`);
-              } catch (refErr) {
-                logWarn(`SettingsPanel.testToken: git refs fallback also failed: ${refErr instanceof Error ? refErr.message : refErr}`);
-                warning = (warning ? warning + "\n" : "") + "⚠ 无法获取分支列表，请检查 Token 权限。";
-              }
-            }
-          } catch (repoErr: unknown) {
-            const status = (repoErr as { status?: number }).status;
-            if (status === 404) {
-              logWarn(`SettingsPanel.testToken: repo not found or inaccessible ${owner}/${repo}`);
-              if (!createRepoIfMissing) {
-                this.panel?.webview.postMessage({
-                  type: "testResult", ok: false,
-                  msg: `验证失败: 目标仓库不存在或当前 Token 无访问权限 (${owner}/${repo})`
-                });
-                return;
-              }
-              if (owner !== user.data.login) {
-                this.panel?.webview.postMessage({
-                  type: "testResult", ok: false,
-                  msg: `验证失败: 仅支持自动创建当前登录用户 (${user.data.login}) 名下仓库，当前为 ${owner}/${repo}`
-                });
-                return;
-              }
-              logInfo(`SettingsPanel.testToken: creating repository ${owner}/${repo} (${visibility})`);
-              try {
-                await withTimeout(
-                  octokit.repos.createForAuthenticatedUser({ name: repo, private: visibility === "private", auto_init: false }),
-                  15_000, "创建仓库超时（15s）"
-                );
-                const createdRepo = await withTimeout(octokit.repos.get({ owner, repo }), 15_000, "新建仓库权限检查超时（15s）");
-                const createdPerms = createdRepo.data.permissions;
-                const createdCanPush = Boolean(createdPerms?.push || createdPerms?.admin || createdPerms?.maintain);
-                if (!createdCanPush) {
-                  const createdPermText = createdPerms
-                    ? [createdPerms.admin ? "admin" : "", createdPerms.maintain ? "maintain" : "", createdPerms.push ? "push" : "", createdPerms.triage ? "triage" : "", createdPerms.pull ? "pull" : ""].filter(Boolean).join(", ")
-                    : "unknown";
-                  this.panel?.webview.postMessage({
-                    type: "testResult", ok: false,
-                    msg: `验证失败: 仓库已创建但无写权限 (${owner}/${repo}, 当前权限: ${createdPermText})`
-                  });
-                  return;
-                }
-                logInfo(`SettingsPanel.testToken: repo created and write permission OK for ${owner}/${repo}`);
-                messageText += ` | Repo created: ${owner}/${repo}`;
-              } catch (createErr: unknown) {
-                const createMsg = createErr instanceof Error ? createErr.message : String(createErr);
-                if (!createMsg.includes("name already exists")) {
-                  logError("SettingsPanel.testToken: create repository failed", createErr);
-                  this.panel?.webview.postMessage({
-                    type: "testResult", ok: false,
-                    msg: `验证失败: 自动创建仓库失败 (${owner}/${repo}) - ${createMsg}`
-                  });
-                  return;
-                }
-                logWarn(`SettingsPanel.testToken: repo already exists, fallback permission check ${owner}/${repo}`);
-                try {
-                  const existingRepo = await withTimeout(octokit.repos.get({ owner, repo }), 15_000, "已存在仓库权限检查超时（15s）");
-                  const existingPerms = existingRepo.data.permissions;
-                  const existingCanPush = Boolean(existingPerms?.push || existingPerms?.admin || existingPerms?.maintain);
-                  if (!existingCanPush) {
-                    const existingPermText = existingPerms
-                      ? [existingPerms.admin ? "admin" : "", existingPerms.maintain ? "maintain" : "", existingPerms.push ? "push" : "", existingPerms.triage ? "triage" : "", existingPerms.pull ? "pull" : ""].filter(Boolean).join(", ")
-                      : "unknown";
-                    this.panel?.webview.postMessage({
-                      type: "testResult", ok: false,
-                      msg: `验证失败: 仓库已存在但无写权限 (${owner}/${repo}, 当前权限: ${existingPermText})`
-                    });
-                    return;
-                  }
-                  messageText += ` | Repo OK (existing): ${owner}/${repo}`;
-                } catch (existingErr: unknown) {
-                  const existingMsg = existingErr instanceof Error ? existingErr.message : String(existingErr);
-                  logError("SettingsPanel.testToken: existing repo permission fallback failed", existingErr);
-                  this.panel?.webview.postMessage({
-                    type: "testResult", ok: false,
-                    msg: `验证失败: 仓库已存在，但无法验证写权限 (${owner}/${repo}) - ${existingMsg}`
-                  });
-                  return;
-                }
-              }
-            } else {
-              logError("SettingsPanel.testToken: repo permission check failed", repoErr);
-              throw repoErr;
-            }
-          }
-        }
-
-        if (branches.length > 0) {
-          messageText += ` | Branches: ${branches.join(", ")}`;
-        }
-        logInfo(`SettingsPanel.testToken: success (${Date.now() - start}ms), branches=${branches.length}`);
-        this.panel?.webview.postMessage({
-          type: "testResult", ok: true, msg: messageText, warning, branches,
+        const payload = (message.payload as Partial<SettingsPayload> | undefined) ?? {};
+        const result = await validateGitHubToken({
+          token: rawToken,
+          repository: String(payload.repository ?? "").trim(),
+          createRepoIfMissing: Boolean(payload.createRepoIfMissing),
+          visibility: payload.visibility === "public" ? "public" : "private",
         });
+        this.panel?.webview.postMessage({ type: "testResult", ...result });
       } catch (e) {
         logError("SettingsPanel.testToken: failed", e);
-        this.panel?.webview.postMessage({ type: "testResult", ok: false, msg: `验证失败: ${e instanceof Error ? e.message : e}` });
+        this.panel?.webview.postMessage({
+          type: "testResult",
+          ok: false,
+          msg: `验证失败: ${e instanceof Error ? e.message : e}`,
+        });
       }
     });
 
@@ -363,8 +128,7 @@ export class SettingsPanel {
     const tokenPlaceholder = tokenMask
       ? escapeHtml(tokenMask) + " (clear to change)"
       : "ghp_xxxxxxxxxxxxxxxxxxxx";
-
-    const I18N_JSON = JSON.stringify(i18n);
+    const I18N_JSON = JSON.stringify(SETTINGS_I18N).replace(/</g, "\\u003c");
 
     return `<!doctype html>
 <html>
@@ -388,338 +152,336 @@ export class SettingsPanel {
       --card-bg: var(--vscode-editorWidget-background, #252526);
       --card-border: var(--vscode-editorWidget-border, #454545);
       --divider: var(--vscode-panel-border, #3e3e3e);
-      --ok: #4ec9b0;
-      --err: #f48771;
-      --warn: #cca700;
+      --ok: #4ec9b0; --err: #f48771; --warn: #cca700;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
       font-size: 13px; color: var(--fg); background: var(--bg);
-      padding: 0; display: flex; justify-content: center;
+      display: flex; justify-content: center;
     }
-    .page { width: 100%; max-width: 580px; padding: 32px 24px 48px; }
-    .header { margin-bottom: 28px; display: flex; align-items: flex-start; justify-content: space-between; }
-    .header-left {}
-    .header-left h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.3px; margin-bottom: 6px; }
-    .header-left p { color: var(--fg-dim); font-size: 13px; line-height: 1.5; }
+    .page { width: 100%; max-width: 600px; padding: 32px 24px 48px; }
+    .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 24px; }
+    .header-left { display: flex; align-items: center; gap: 12px; }
+    .header-icon {
+      width: 36px; height: 36px; border-radius: 8px;
+      background: linear-gradient(135deg, #0078d4, #68217a);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 16px; color: #fff; font-weight: 700; flex-shrink: 0;
+    }
+    .header h1 { font-size: 18px; font-weight: 600; }
+    .header p { font-size: 12px; color: var(--fg-dim); margin-top: 2px; }
     .lang-switch {
-      display: inline-flex; border: 1px solid var(--input-border); border-radius: 4px; overflow: hidden; flex-shrink: 0; margin-top: 4px;
+      display: flex; border: 1px solid var(--card-border); border-radius: 6px;
+      overflow: hidden; flex-shrink: 0;
     }
     .lang-btn {
-      padding: 4px 10px; font-size: 11px; cursor: pointer; border: none;
-      background: var(--input-bg); color: var(--fg-dim); transition: all 0.15s;
+      padding: 4px 10px; border: none; background: transparent; color: var(--fg-dim);
+      font-size: 11px; cursor: pointer; font-weight: 500;
     }
-    .lang-btn:first-child { border-right: 1px solid var(--input-border); }
     .lang-btn.active { background: var(--btn-bg); color: var(--btn-fg); }
-    .lang-btn:hover:not(.active) { color: var(--fg); }
     .card {
       background: var(--card-bg); border: 1px solid var(--card-border);
-      border-radius: 8px; margin-bottom: 16px; overflow: hidden;
+      border-radius: 8px; padding: 20px; margin-bottom: 16px;
     }
-    .card-head {
+    .card-title {
+      font-size: 13px; font-weight: 600; margin-bottom: 16px;
       display: flex; align-items: center; gap: 8px;
-      padding: 14px 18px; border-bottom: 1px solid var(--divider);
-      font-size: 13px; font-weight: 600;
     }
-    .card-head .step {
-      display: inline-flex; align-items: center; justify-content: center;
-      width: 22px; height: 22px; border-radius: 50%;
+    .step {
+      width: 20px; height: 20px; border-radius: 50%;
       background: var(--btn-bg); color: var(--btn-fg);
-      font-size: 11px; font-weight: 700; flex-shrink: 0;
+      font-size: 11px; font-weight: 600;
+      display: inline-flex; align-items: center; justify-content: center;
     }
-    .card-head .badge {
-      margin-left: auto; font-size: 11px; font-weight: 500;
-      padding: 2px 8px; border-radius: 10px;
-    }
+    .badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; margin-left: auto; font-weight: 500; }
     .badge.ok { background: rgba(78,201,176,0.15); color: var(--ok); }
-    .badge.none { background: rgba(244,135,113,0.12); color: var(--err); }
-    .card-body { padding: 18px; }
-    .fg { margin-bottom: 16px; }
-    .fg:last-child { margin-bottom: 0; }
-    .fg > label { display: block; font-size: 12px; font-weight: 500; color: var(--fg-dim); margin-bottom: 5px; letter-spacing: 0.2px; }
-    .fg .hint { font-size: 11px; color: var(--fg-dim); margin-top: 4px; line-height: 1.4; opacity: 0.8; }
+    .badge.none { background: rgba(204,167,0,0.15); color: var(--warn); }
+    .field { margin-bottom: 14px; }
+    .field:last-child { margin-bottom: 0; }
+    .field-label { display: block; font-size: 12px; font-weight: 500; margin-bottom: 5px; }
+    .field-hint { font-size: 11px; color: var(--fg-dim); margin-top: 4px; line-height: 1.5; }
+    .input-row { display: flex; gap: 8px; }
+    .input-row input { flex: 1; }
     input[type="text"], input[type="password"], select {
-      width: 100%; padding: 7px 10px; font-size: 13px; border-radius: 4px;
+      width: 100%; height: 32px; padding: 0 10px;
       background: var(--input-bg); color: var(--input-fg);
-      border: 1px solid var(--input-border); outline: none; transition: border-color 0.15s;
+      border: 1px solid var(--input-border); border-radius: 4px;
+      font-size: 13px; font-family: inherit; outline: none;
     }
     input:focus, select:focus { border-color: var(--focus-border); }
-    .input-row { display: flex; gap: 6px; }
-    .input-row input { flex: 1; }
-    .input-row button { flex-shrink: 0; }
-    .btn {
-      display: inline-flex; align-items: center; justify-content: center;
-      padding: 7px 16px; font-size: 12px; font-weight: 500;
-      border-radius: 4px; cursor: pointer; border: none; transition: background 0.15s, opacity 0.15s;
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .toggle-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 0; border-bottom: 1px solid var(--divider);
     }
-    .btn:active { opacity: 0.85; }
-    .btn-primary { background: var(--btn-bg); color: var(--btn-fg); }
-    .btn-primary:hover { background: var(--btn-hover); }
-    .btn-secondary { background: var(--btn-sec-bg); color: var(--btn-sec-fg); }
-    .btn-secondary:hover { background: var(--btn-sec-hover); }
-    .btn-save { width: 100%; padding: 10px; font-size: 13px; font-weight: 600; border-radius: 6px; margin-top: 8px; }
-    .toggle-row { display: flex; align-items: center; justify-content: space-between; padding: 10px 0; }
-    .toggle-row .label { font-size: 13px; font-weight: 500; }
-    .toggle-row .desc { font-size: 11px; color: var(--fg-dim); margin-top: 2px; }
-    .switch { position: relative; width: 40px; height: 22px; flex-shrink: 0; }
+    .toggle-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .toggle-info { flex: 1; padding-right: 12px; }
+    .toggle-name { font-size: 13px; }
+    .toggle-desc { font-size: 11px; color: var(--fg-dim); margin-top: 2px; }
+    .switch { position: relative; width: 36px; height: 20px; flex-shrink: 0; }
     .switch input { opacity: 0; width: 0; height: 0; }
     .slider {
-      position: absolute; inset: 0; cursor: pointer;
-      background: var(--input-border); border-radius: 11px; transition: background 0.2s;
+      position: absolute; inset: 0; border-radius: 10px;
+      background: var(--input-border); cursor: pointer; transition: background 0.2s;
     }
     .slider::before {
-      content: ""; position: absolute; left: 3px; top: 3px;
-      width: 16px; height: 16px; border-radius: 50%;
-      background: var(--fg); transition: transform 0.2s;
+      content: ""; position: absolute; width: 14px; height: 14px;
+      left: 3px; top: 3px; border-radius: 50%; background: #fff; transition: transform 0.2s;
     }
     .switch input:checked + .slider { background: var(--btn-bg); }
-    .switch input:checked + .slider::before { transform: translateX(18px); }
-    .inline { display: flex; gap: 12px; align-items: flex-start; }
-    .inline > * { flex: 1; }
-    .ck { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; padding: 6px 0; user-select: none; }
-    .ck input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--btn-bg); cursor: pointer; flex-shrink: 0; }
-    .pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .switch input:checked + .slider::before { transform: translateX(16px); }
+    .pills { display: flex; gap: 6px; margin-top: 6px; }
     .pill {
-      padding: 5px 14px; font-size: 12px; border-radius: 14px;
-      background: var(--input-bg); color: var(--fg-dim);
-      border: 1px solid var(--input-border); cursor: pointer; transition: all 0.15s; user-select: none;
+      padding: 5px 14px; border-radius: 14px; border: 1px solid var(--input-border);
+      background: transparent; color: var(--fg); font-size: 12px; cursor: pointer;
     }
     .pill.active { background: var(--btn-bg); color: var(--btn-fg); border-color: var(--btn-bg); }
-    .pill:hover:not(.active) { border-color: var(--focus-border); color: var(--fg); }
-    .sep { border: none; border-top: 1px solid var(--divider); margin: 16px 0; }
-    .scope-grid { display: flex; gap: 12px; }
+    .scope-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 6px; }
     .scope-card {
-      flex: 1; display: flex; align-items: center; gap: 10px;
-      padding: 12px 14px; border-radius: 6px;
-      background: var(--input-bg); border: 1px solid var(--input-border);
-      cursor: pointer; transition: border-color 0.15s; user-select: none;
+      border: 1px solid var(--input-border); border-radius: 6px; padding: 10px 12px;
+      cursor: pointer; display: flex; align-items: center; gap: 8px; user-select: none;
     }
-    .scope-card:hover { border-color: var(--focus-border); }
-    .scope-card.on { border-color: var(--btn-bg); }
-    .scope-card input { display: none; }
-    .scope-icon { font-size: 20px; flex-shrink: 0; }
-    .scope-label { font-size: 13px; font-weight: 500; }
-    .scope-desc { font-size: 11px; color: var(--fg-dim); margin-top: 1px; }
-    .toast {
-      padding: 10px 14px; border-radius: 6px; font-size: 12px;
-      margin-top: 12px; display: none; line-height: 1.4;
+    .scope-card.on { border-color: var(--focus-border); background: rgba(0,120,212,0.1); }
+    .scope-card input { width: auto; height: auto; }
+    .btn {
+      height: 32px; padding: 0 16px; border: none; border-radius: 4px;
+      font-size: 13px; font-weight: 500; cursor: pointer; font-family: inherit;
     }
+    .btn-primary { background: var(--btn-bg); color: var(--btn-fg); }
+    .btn-primary:hover { background: var(--btn-hover); }
+    .btn-sec { background: var(--btn-sec-bg); color: var(--btn-sec-fg); }
+    .btn-sec:hover { background: var(--btn-sec-hover); }
+    .footer { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 20px; }
+    .toast { font-size: 12px; padding: 8px 12px; border-radius: 4px; margin-top: 10px; display: none; white-space: pre-line; }
     .toast.success { display: block; background: rgba(78,201,176,0.12); color: var(--ok); border: 1px solid rgba(78,201,176,0.3); }
     .toast.error { display: block; background: rgba(244,135,113,0.12); color: var(--err); border: 1px solid rgba(244,135,113,0.3); }
-    .toast.info { display: block; background: rgba(204,167,0,0.1); color: var(--warn); border: 1px solid rgba(204,167,0,0.25); }
-    .sub-section { padding-left: 4px; margin-top: 12px; }
-    .sub-section.hidden { display: none; }
-    .branch-wrapper { position: relative; }
-    .branch-dropdown {
-      position: absolute; top: 100%; left: 0; right: 0; z-index: 9999;
-      background: var(--input-bg); border: 1px solid var(--focus-border);
-      border-top: none; border-radius: 0 0 4px 4px;
-      max-height: 180px; overflow-y: auto; box-shadow: 0 4px 8px rgba(0,0,0,0.3);
+    .toast.info { display: block; background: rgba(0,120,212,0.12); color: #6cb6ff; border: 1px solid rgba(0,120,212,0.3); }
+    .hidden { display: none; }
+    .combo-wrap { position: relative; }
+    .combo-row { display: flex; }
+    .combo-row input { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+    .combo-toggle {
+      width: 32px; height: 32px; border: 1px solid var(--input-border); border-left: none;
+      border-radius: 0 4px 4px 0; background: var(--btn-sec-bg); color: var(--fg);
+      cursor: pointer; font-size: 10px; flex-shrink: 0;
     }
-    .branch-dropdown.hidden { display: none; }
-    .branch-option {
-      padding: 6px 10px; cursor: pointer; font-size: 13px; color: var(--input-fg);
+    .combo-menu {
+      position: absolute; top: 100%; left: 0; right: 0; z-index: 100;
+      margin-top: 2px; max-height: 180px; overflow-y: auto;
+      background: var(--card-bg); border: 1px solid var(--focus-border);
+      border-radius: 4px; box-shadow: 0 4px 12px rgba(0,0,0,0.4);
     }
-    .branch-option:hover { background: var(--btn-bg); color: var(--btn-fg); }
+    .combo-item { padding: 6px 10px; font-size: 13px; cursor: pointer; }
+    .combo-item:hover, .combo-item.selected { background: var(--btn-bg); color: var(--btn-fg); }
+    .combo-empty { padding: 8px 10px; font-size: 12px; color: var(--fg-dim); }
   </style>
 </head>
 <body>
   <div class="page">
     <div class="header">
       <div class="header-left">
-        <h1 data-i18n="headerTitle">${t(lang, "headerTitle")}</h1>
-        <p data-i18n="headerDesc">${t(lang, "headerDesc")}</p>
+        <div class="header-icon">CC</div>
+        <div>
+          <h1 data-i18n="headerTitle">${escapeHtml(tr(lang, "headerTitle"))}</h1>
+          <p data-i18n="headerDesc">${escapeHtml(tr(lang, "headerDesc"))}</p>
+        </div>
       </div>
       <div class="lang-switch">
-        <button class="lang-btn${lang === "zh-CN" ? " active" : ""}" data-lang="zh-CN">中文</button>
-        <button class="lang-btn${lang === "en" ? " active" : ""}" data-lang="en">EN</button>
+        <button class="lang-btn${lang === "zh-CN" ? " active" : ""}" id="langZh">中文</button>
+        <button class="lang-btn${lang === "en" ? " active" : ""}" id="langEn">EN</button>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-head">
-        <span class="step">1</span>
-        <span data-i18n="localStorageStep">${t(lang, "localStorageStep")}</span>
-      </div>
-      <div class="card-body">
-        <div class="fg">
-          <label data-i18n="localPathLabel">${t(lang, "localPathLabel")}</label>
-          <input id="localPath" type="text" value="${localPathValue}" placeholder="~/.cursor-chronicle" />
-          <p class="hint" data-i18n-html="localPathHint">${t(lang, "localPathHint")}</p>
-        </div>
+      <div class="card-title"><span class="step">1</span> <span data-i18n="localStorageStep">${escapeHtml(tr(lang, "localStorageStep"))}</span></div>
+      <div class="field">
+        <label class="field-label" data-i18n="localPathLabel">${escapeHtml(tr(lang, "localPathLabel"))}</label>
+        <input id="localPath" type="text" value="${localPathValue}" placeholder="~/.cursor-chronicle" />
+        <div class="field-hint" data-i18n-html="localPathHint">${tr(lang, "localPathHint")}</div>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-head">
-        <span class="step">2</span>
-        <span data-i18n="githubStep">${t(lang, "githubStep")}</span>
-        <span id="connBadge" class="badge ${tokenMask ? "ok" : "none"}" data-i18n="${tokenMask ? "connected" : "notConnected"}">${tokenMask ? t(lang, "connected") : t(lang, "notConnected")}</span>
+      <div class="card-title">
+        <span class="step">2</span> <span data-i18n="githubStep">${escapeHtml(tr(lang, "githubStep"))}</span>
+        <span class="badge ${tokenMask ? "ok" : "none"}" id="connBadge">${escapeHtml(tokenMask ? tr(lang, "connected") : tr(lang, "notConnected"))}</span>
       </div>
-      <div class="card-body">
-        <div class="fg">
-          <label data-i18n="tokenLabel">${t(lang, "tokenLabel")}</label>
-          <div class="input-row">
-            <input id="token" type="password" placeholder="${tokenPlaceholder}" />
-            <button class="btn btn-secondary" id="testBtn" data-i18n="testBtn">${t(lang, "testBtn")}</button>
-          </div>
-          <p class="hint" data-i18n-html="tokenHint">${t(lang, "tokenHint")}</p>
-          <div id="testResult" class="toast"></div>
+      <div class="field">
+        <label class="field-label" data-i18n="tokenLabel">${escapeHtml(tr(lang, "tokenLabel"))}</label>
+        <div class="input-row">
+          <input id="token" type="password" value="${tokenMask ? "__MASKED__" : ""}" placeholder="${tokenPlaceholder}" />
+          <button class="btn btn-sec" id="testBtn" data-i18n="testBtn">${escapeHtml(tr(lang, "testBtn"))}</button>
         </div>
-        <div class="fg">
-          <label data-i18n="repoLabel">${t(lang, "repoLabel")}</label>
-          <input id="repo" type="text" value="${repoValue}" placeholder="your-username/cursor-chronicle-data" />
+        <div class="field-hint" data-i18n-html="tokenHint">${tr(lang, "tokenHint")}</div>
+        <div class="toast" id="testResult"></div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" data-i18n="repoLabel">${escapeHtml(tr(lang, "repoLabel"))}</label>
+          <input id="repo" type="text" value="${repoValue}" placeholder="username/cursor-chronicle" />
         </div>
-        <div class="fg">
-          <label data-i18n="branchLabel">${t(lang, "branchLabel")}</label>
-          <div class="branch-wrapper">
-            <input id="branch" type="text" value="${branchValue}" placeholder="master" autocomplete="off" />
-            <div id="branchDropdown" class="branch-dropdown hidden"></div>
+        <div class="field">
+          <label class="field-label" data-i18n="branchLabel">${escapeHtml(tr(lang, "branchLabel"))}</label>
+          <div class="combo-wrap" id="branchCombo">
+            <div class="combo-row">
+              <input id="branch" type="text" value="${branchValue}" placeholder="master" autocomplete="off" />
+              <button type="button" class="combo-toggle" id="branchToggle" title="选择分支">▼</button>
+            </div>
+            <div class="combo-menu hidden" id="branchMenu"></div>
           </div>
-          <p class="hint" data-i18n-html="branchHint">${t(lang, "branchHint")}</p>
-        </div>
-        <div class="inline">
-          <div class="fg">
-            <label class="ck"><input id="createRepo" type="checkbox" ${initial.createRepoIfMissing ? "checked" : ""}/> <span data-i18n="createRepoLabel">${t(lang, "createRepoLabel")}</span></label>
-          </div>
-          <div class="fg">
-            <label data-i18n="visibilityLabel">${t(lang, "visibilityLabel")}</label>
-            <select id="visibility">
-              <option value="private" ${initial.visibility === "private" ? "selected" : ""}>Private</option>
-              <option value="public" ${initial.visibility === "public" ? "selected" : ""}>Public</option>
-            </select>
-          </div>
+          <div class="field-hint" data-i18n="branchHint">${escapeHtml(tr(lang, "branchHint"))}</div>
         </div>
       </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <span class="step">3</span>
-        <span data-i18n="syncStep">${t(lang, "syncStep")}</span>
-      </div>
-      <div class="card-body">
-        <div class="toggle-row">
-          <div>
-            <div class="label" data-i18n="autoSyncLabel">${t(lang, "autoSyncLabel")}</div>
-            <div class="desc" data-i18n="autoSyncDesc">${t(lang, "autoSyncDesc")}</div>
-          </div>
-          <label class="switch">
-            <input id="autoSync" type="checkbox" ${initial.autoSync ? "checked" : ""}/>
-            <span class="slider"></span>
+      <div class="grid-2">
+        <div class="field">
+          <label class="field-label" data-i18n="visibilityLabel">${escapeHtml(tr(lang, "visibilityLabel"))}</label>
+          <select id="visibility">
+            <option value="private" ${initial.visibility === "private" ? "selected" : ""}>Private</option>
+            <option value="public" ${initial.visibility === "public" ? "selected" : ""}>Public</option>
+          </select>
+        </div>
+        <div class="field" style="display:flex;align-items:flex-end;padding-bottom:6px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+            <input id="createRepo" type="checkbox" ${initial.createRepoIfMissing ? "checked" : ""} />
+            <span data-i18n="createRepoLabel">${escapeHtml(tr(lang, "createRepoLabel"))}</span>
           </label>
         </div>
+      </div>
+    </div>
 
-        <div id="intervalSection" class="sub-section${initial.autoSync ? "" : " hidden"}">
-          <label style="font-size:12px;color:var(--fg-dim);margin-bottom:8px;display:block;" data-i18n="intervalLabel">${t(lang, "intervalLabel")}</label>
-          <div class="pills">
-            <span class="pill${initial.intervalMinutes === 5 ? " active" : ""}" data-val="5" data-i18n="min5">${t(lang, "min5")}</span>
-            <span class="pill${initial.intervalMinutes === 10 ? " active" : ""}" data-val="10" data-i18n="min10">${t(lang, "min10")}</span>
-            <span class="pill${initial.intervalMinutes === 30 ? " active" : ""}" data-val="30" data-i18n="min30">${t(lang, "min30")}</span>
-            <span class="pill${initial.intervalMinutes === 60 ? " active" : ""}" data-val="60" data-i18n="min60">${t(lang, "min60")}</span>
-          </div>
+    <div class="card">
+      <div class="card-title"><span class="step">3</span> <span data-i18n="syncStep">${escapeHtml(tr(lang, "syncStep"))}</span></div>
+      <div class="toggle-row">
+        <div class="toggle-info">
+          <div class="toggle-name" data-i18n="autoSyncLabel">${escapeHtml(tr(lang, "autoSyncLabel"))}</div>
+          <div class="toggle-desc" data-i18n="autoSyncDesc">${escapeHtml(tr(lang, "autoSyncDesc"))}</div>
         </div>
-
-        <hr class="sep" />
-
-        <label style="font-size:12px;color:var(--fg-dim);margin-bottom:10px;display:block;" data-i18n="scopeLabel">${t(lang, "scopeLabel")}</label>
-        <div class="scope-grid">
+        <label class="switch">
+          <input id="autoSync" type="checkbox" ${initial.autoSync ? "checked" : ""} />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="field ${initial.autoSync ? "" : "hidden"}" id="intervalSection" style="padding-top:10px;">
+        <label class="field-label" data-i18n="intervalLabel">${escapeHtml(tr(lang, "intervalLabel"))}</label>
+        <div class="pills">
+          <button class="pill${initial.intervalMinutes === 5 ? " active" : ""}" data-val="5" data-i18n="min5">${escapeHtml(tr(lang, "min5"))}</button>
+          <button class="pill${initial.intervalMinutes === 10 ? " active" : ""}" data-val="10" data-i18n="min10">${escapeHtml(tr(lang, "min10"))}</button>
+          <button class="pill${initial.intervalMinutes === 30 ? " active" : ""}" data-val="30" data-i18n="min30">${escapeHtml(tr(lang, "min30"))}</button>
+          <button class="pill${initial.intervalMinutes === 60 ? " active" : ""}" data-val="60" data-i18n="min60">${escapeHtml(tr(lang, "min60"))}</button>
+        </div>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-info">
+          <div class="toggle-name" data-i18n="redactLabel">${escapeHtml(tr(lang, "redactLabel"))}</div>
+          <div class="toggle-desc" data-i18n="redactDesc">${escapeHtml(tr(lang, "redactDesc"))}</div>
+        </div>
+        <label class="switch">
+          <input id="redactSecrets" type="checkbox" ${initial.redactSecrets ? "checked" : ""} />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="field" style="padding-top:12px;">
+        <label class="field-label" data-i18n="scopeLabel">${escapeHtml(tr(lang, "scopeLabel"))}</label>
+        <div class="scope-cards">
           <label class="scope-card${initial.syncConversations ? " on" : ""}" id="scopeConv">
-            <input id="syncConv" type="checkbox" ${initial.syncConversations ? "checked" : ""}/>
-            <span class="scope-icon">&#128172;</span>
+            <input id="syncConv" type="checkbox" ${initial.syncConversations ? "checked" : ""} />
             <div>
-              <div class="scope-label" data-i18n="scopeConvLabel">${t(lang, "scopeConvLabel")}</div>
-              <div class="scope-desc" data-i18n="scopeConvDesc">${t(lang, "scopeConvDesc")}</div>
+              <div data-i18n="scopeConvLabel">${escapeHtml(tr(lang, "scopeConvLabel"))}</div>
+              <div style="font-size:11px;color:var(--fg-dim);" data-i18n="scopeConvDesc">${escapeHtml(tr(lang, "scopeConvDesc"))}</div>
             </div>
           </label>
           <label class="scope-card${initial.syncSkills ? " on" : ""}" id="scopeSkill">
-            <input id="syncSkills" type="checkbox" ${initial.syncSkills ? "checked" : ""}/>
-            <span class="scope-icon">&#128736;</span>
+            <input id="syncSkills" type="checkbox" ${initial.syncSkills ? "checked" : ""} />
             <div>
-              <div class="scope-label" data-i18n="scopeSkillLabel">${t(lang, "scopeSkillLabel")}</div>
-              <div class="scope-desc" data-i18n="scopeSkillDesc">${t(lang, "scopeSkillDesc")}</div>
+              <div data-i18n="scopeSkillLabel">${escapeHtml(tr(lang, "scopeSkillLabel"))}</div>
+              <div style="font-size:11px;color:var(--fg-dim);" data-i18n="scopeSkillDesc">${escapeHtml(tr(lang, "scopeSkillDesc"))}</div>
             </div>
           </label>
         </div>
       </div>
     </div>
 
-    <button class="btn btn-primary btn-save" id="saveBtn" data-i18n="saveBtn">${t(lang, "saveBtn")}</button>
-    <div id="saveResult" class="toast"></div>
+    <div class="toast" id="saveResult"></div>
+    <div class="footer">
+      <button class="btn btn-primary" id="saveBtn" data-i18n="saveBtn">${escapeHtml(tr(lang, "saveBtn"))}</button>
+    </div>
   </div>
 
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
-    const $ = (id) => document.getElementById(id);
-    const uiLog = (msg) => vscode.postMessage({ type: 'uiLog', msg });
-    const uiError = (msg) => vscode.postMessage({ type: 'uiError', msg });
-    const on = (id, event, handler) => {
-      const el = $(id);
-      if (!el) { uiError('missing element: ' + id); return; }
-      el.addEventListener(event, handler);
-    };
-
     const I18N = ${I18N_JSON};
-    let currentLang = '${lang}';
-    let hasExistingToken = ${tokenMask ? "true" : "false"};
+    let currentLang = ${JSON.stringify(lang)};
     let selectedInterval = ${initial.intervalMinutes};
+    let hasExistingToken = ${tokenMask ? "true" : "false"};
     let branchOptions = [];
-    uiLog('script initialized, lang=' + currentLang);
 
-    function renderBranchDropdown(filter) {
-      const dd = $('branchDropdown');
-      dd.innerHTML = '';
-      const opts = filter
-        ? branchOptions.filter((b) => b.toLowerCase().includes(filter.toLowerCase()))
-        : branchOptions;
-      if (opts.length === 0) { dd.classList.add('hidden'); return; }
-      opts.forEach((b) => {
-        const div = document.createElement('div');
-        div.className = 'branch-option';
-        div.textContent = b;
-        div.addEventListener('mousedown', (e) => {
-          e.preventDefault();
-          $('branch').value = b;
-          $('branchDropdown').classList.add('hidden');
-        });
-        dd.appendChild(div);
-      });
-      dd.classList.remove('hidden');
-    }
+    const $ = (id) => document.getElementById(id);
+    const on = (id, ev, fn) => { const el = $(id); if (el) el.addEventListener(ev, fn); };
 
-    on('branch', 'input', () => { if (branchOptions.length > 0) renderBranchDropdown($('branch').value); });
-    on('branch', 'focus', () => { if (branchOptions.length > 0) renderBranchDropdown($('branch').value); });
-    on('branch', 'blur', () => { setTimeout(() => $('branchDropdown').classList.add('hidden'), 150); });
-
-    window.addEventListener('error', (ev) => { uiError('window error: ' + (ev.message || 'unknown')); });
-
-    function applyLang(lang) {
-      currentLang = lang;
-      const strings = I18N[lang] || I18N['en'];
+    function applyLang(l) {
+      currentLang = l;
+      const dict = I18N[l] || I18N.en;
       document.querySelectorAll('[data-i18n]').forEach((el) => {
-        const key = el.getAttribute('data-i18n');
-        if (strings[key]) el.textContent = strings[key];
+        const k = el.getAttribute('data-i18n');
+        if (dict[k]) el.textContent = dict[k];
       });
       document.querySelectorAll('[data-i18n-html]').forEach((el) => {
-        const key = el.getAttribute('data-i18n-html');
-        if (strings[key]) el.innerHTML = strings[key];
+        const k = el.getAttribute('data-i18n-html');
+        if (dict[k]) el.innerHTML = dict[k];
       });
-      document.querySelectorAll('.lang-btn').forEach((btn) => {
-        btn.classList.toggle('active', btn.dataset.lang === lang);
-      });
-      vscode.postMessage({ type: 'langChange', lang });
+      $('connBadge').textContent = hasExistingToken ? dict.connected : dict.notConnected;
+      $('langZh').classList.toggle('active', l === 'zh-CN');
+      $('langEn').classList.toggle('active', l === 'en');
     }
 
-    document.querySelectorAll('.lang-btn').forEach((btn) => {
-      btn.addEventListener('click', () => applyLang(btn.dataset.lang));
+    on('langZh', 'click', () => { applyLang('zh-CN'); vscode.postMessage({ type: 'langChange', lang: 'zh-CN' }); });
+    on('langEn', 'click', () => { applyLang('en'); vscode.postMessage({ type: 'langChange', lang: 'en' }); });
+
+    function renderBranchMenu(filter) {
+      const menu = $('branchMenu');
+      const cur = $('branch').value.trim();
+      const q = (filter || '').toLowerCase();
+      const items = branchOptions.filter((b) => !q || b.toLowerCase().includes(q));
+      menu.innerHTML = '';
+      if (items.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'combo-empty';
+        empty.textContent = branchOptions.length === 0 ? '请先点击上方「验证」加载远程分支' : '无匹配分支（可直接输入新建）';
+        menu.appendChild(empty);
+      } else {
+        items.forEach((b) => {
+          const item = document.createElement('div');
+          item.className = 'combo-item' + (b === cur ? ' selected' : '');
+          item.textContent = b;
+          item.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            $('branch').value = b;
+            menu.classList.add('hidden');
+          });
+          menu.appendChild(item);
+        });
+      }
+      menu.classList.remove('hidden');
+    }
+
+    on('branchToggle', 'click', () => {
+      const menu = $('branchMenu');
+      if (menu.classList.contains('hidden')) renderBranchMenu('');
+      else menu.classList.add('hidden');
+    });
+    on('branch', 'focus', () => { if (branchOptions.length > 0) renderBranchMenu(''); });
+    on('branch', 'input', () => { if (branchOptions.length > 0) renderBranchMenu($('branch').value); });
+    document.addEventListener('click', (e) => {
+      const combo = $('branchCombo');
+      if (combo && !combo.contains(e.target)) $('branchMenu').classList.add('hidden');
     });
 
     on('token', 'focus', () => {
-      if (hasExistingToken && !$('token').value) {
-        $('token').value = '__MASKED__';
-        $('token').select();
-      }
+      if ($('token').value === '__MASKED__') $('token').value = '';
+    });
+    on('token', 'blur', () => {
+      if (!$('token').value && hasExistingToken) $('token').value = '__MASKED__';
     });
 
     on('testBtn', 'click', () => {
@@ -728,19 +490,20 @@ export class SettingsPanel {
       $('testResult').textContent = I18N[currentLang]?.testing || 'Verifying...';
       $('testResult').style.display = 'block';
       vscode.postMessage({
-        type: 'testToken', token, lang: currentLang,
+        type: 'testToken',
+        token,
+        lang: currentLang,
         payload: {
           createRepoIfMissing: $('createRepo').checked,
           repository: $('repo').value,
-          visibility: $('visibility').value
-        }
+          visibility: $('visibility').value,
+        },
       });
     });
 
     on('autoSync', 'change', () => {
       $('intervalSection').classList.toggle('hidden', !$('autoSync').checked);
     });
-
     document.querySelectorAll('.pill').forEach((pill) => {
       pill.addEventListener('click', () => {
         document.querySelectorAll('.pill').forEach((p) => p.classList.remove('active'));
@@ -748,9 +511,8 @@ export class SettingsPanel {
         selectedInterval = Number(pill.dataset.val);
       });
     });
-
-    on('syncConv', 'change', () => { $('scopeConv').classList.toggle('on', $('syncConv').checked); });
-    on('syncSkills', 'change', () => { $('scopeSkill').classList.toggle('on', $('syncSkills').checked); });
+    on('syncConv', 'change', () => $('scopeConv').classList.toggle('on', $('syncConv').checked));
+    on('syncSkills', 'change', () => $('scopeSkill').classList.toggle('on', $('syncSkills').checked));
 
     on('saveBtn', 'click', () => {
       const tokenVal = $('token').value;
@@ -766,8 +528,9 @@ export class SettingsPanel {
           autoSync: $('autoSync').checked,
           intervalMinutes: selectedInterval,
           syncConversations: $('syncConv').checked,
-          syncSkills: $('syncSkills').checked
-        }
+          syncSkills: $('syncSkills').checked,
+          redactSecrets: $('redactSecrets').checked,
+        },
       });
     });
 
@@ -778,6 +541,7 @@ export class SettingsPanel {
         $('testResult').className = msg.ok ? (msg.warning ? 'toast info' : 'toast success') : 'toast error';
         $('testResult').textContent = text;
         if (msg.ok) {
+          hasExistingToken = true;
           $('connBadge').className = 'badge ok';
           $('connBadge').textContent = I18N[currentLang]?.connected || 'Connected';
         }
@@ -787,9 +551,6 @@ export class SettingsPanel {
           if (!input.value.trim() || !msg.branches.includes(input.value)) {
             input.value = msg.branches[0];
           }
-          uiLog('branches loaded: ' + msg.branches.join(', '));
-        } else if (msg.ok) {
-          uiLog('no branches returned from remote');
         }
       } else if (msg.type === 'saved') {
         $('saveResult').className = 'toast success';
@@ -798,8 +559,7 @@ export class SettingsPanel {
       } else if (msg.type === 'setData') {
         $('localPath').value = msg.data.localProjectPath || '~/.cursor-chronicle';
         $('repo').value = msg.data.repository || '';
-        const branchInput = $('branch');
-        branchInput.value = msg.data.branch || 'master';
+        $('branch').value = msg.data.branch || 'master';
         $('createRepo').checked = msg.data.createRepoIfMissing;
         $('visibility').value = msg.data.visibility;
         $('autoSync').checked = msg.data.autoSync;
@@ -810,6 +570,7 @@ export class SettingsPanel {
         });
         $('syncConv').checked = msg.data.syncConversations;
         $('syncSkills').checked = msg.data.syncSkills;
+        $('redactSecrets').checked = msg.data.redactSecrets;
         $('scopeConv').classList.toggle('on', msg.data.syncConversations);
         $('scopeSkill').classList.toggle('on', msg.data.syncSkills);
         if (msg.tokenMask) {
@@ -824,12 +585,4 @@ export class SettingsPanel {
 </body>
 </html>`;
   }
-}
-
-function getNonce(): string {
-  const bytes = new Uint8Array(16);
-  for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = Math.floor(Math.random() * 256);
-  }
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }

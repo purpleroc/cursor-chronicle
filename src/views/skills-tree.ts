@@ -37,9 +37,6 @@ export class SkillNode extends vscode.TreeItem {
       synced ? "cloud" : "circle-outline",
       synced ? new vscode.ThemeColor("charts.green") : undefined
     );
-    // absolutePath is either a raw filesystem path (local skills) or a serialized URI string
-    // (project/remote skills collected via vscode.workspace.fs). Use Uri.file() for filesystem
-    // paths so that Windows drive-letter paths (C:\...) are handled correctly.
     const skillMd =
       skill.absolutePath.startsWith("vscode-") || skill.absolutePath.startsWith("file:")
         ? vscode.Uri.joinPath(vscode.Uri.parse(skill.absolutePath), "SKILL.md")
@@ -91,10 +88,7 @@ export class SkillsTreeProvider implements vscode.TreeDataProvider<TreeItem> {
     if (element instanceof SkillCategoryNode) {
       return element.childItems;
     }
-
-    if (element) {
-      return [];
-    }
+    if (element) return [];
 
     const state = await this.syncState.load();
     const categories: SkillCategoryNode[] = [];
@@ -118,14 +112,17 @@ export class SkillsTreeProvider implements vscode.TreeDataProvider<TreeItem> {
 
     let remote: RemoteSkillMeta[] = [];
     try {
-      remote = await this.localStore.listSyncedSkills();
+      remote = await this.localStore.skills.listSyncedSkills();
     } catch {
       remote = [];
     }
     if (remote.length > 0) {
       const syncDir = this.localStore.getSyncDir();
       categories.push(
-        new SkillCategoryNode("GitHub 仓库 (可安装)", remote.map((r) => new RemoteSkillNode(r, syncDir)))
+        new SkillCategoryNode(
+          "GitHub 仓库 (可安装)",
+          remote.map((r) => new RemoteSkillNode(r, syncDir))
+        )
       );
     }
 

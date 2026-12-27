@@ -4,14 +4,14 @@
     "module": "CommonJS",
     "lib": ["ES2022"],
     "outDir": "out",
-    "rootDir": "src",
     "strict": true,
     "esModuleInterop": true,
     "moduleResolution": "Node",
+    "resolveJsonModule": true,
     "skipLibCheck": true,
     "sourceMap": true,
     "types": ["node", "vscode"],
     "ignoreDeprecations": "6.0"
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "shared/**/*.json"]
 }

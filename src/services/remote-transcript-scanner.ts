@@ -1,19 +1,8 @@
 import * as vscode from "vscode";
-import path from "node:path";
 import { TranscriptScanResult } from "../models";
 import { resolveProjectName } from "../utils/project-name-resolver";
-
-function cursorProjectsUri(folder: vscode.WorkspaceFolder): vscode.Uri | null {
-  const wsPath = folder.uri.fsPath;
-  if (!wsPath) return null;
-  const parent = path.dirname(wsPath);
-  const cursorProjectsFs = path.join(parent, ".cursor", "projects");
-  return vscode.Uri.from({
-    scheme: folder.uri.scheme,
-    authority: folder.uri.authority,
-    path: cursorProjectsFs,
-  });
-}
+import { detectRemoteHome } from "../utils/remote-home";
+import { logDebug } from "../utils/logger";
 
 async function readDir(uri: vscode.Uri): Promise<[string, vscode.FileType][]> {
   try {
@@ -33,18 +22,21 @@ async function exists(uri: vscode.Uri): Promise<boolean> {
 }
 
 /**
- * Scan agent-transcripts on the remote host (Remote-SSH) via vscode.workspace.fs.
+ * Scans `agent-transcripts` on the remote host (Remote-SSH) via `vscode.workspace.fs`
+ * using `detectRemoteHome()` so arbitrarily nested workspaces still resolve `~/.cursor/projects`.
  */
 export async function scanRemoteAgentTranscripts(
   ignoreProjectNames: string[] = []
 ): Promise<TranscriptScanResult[]> {
   if (!vscode.env.remoteName) return [];
-  const folder = vscode.workspace.workspaceFolders?.[0];
-  if (!folder) return [];
 
-  const projectsRoot = cursorProjectsUri(folder);
-  if (!projectsRoot) return [];
+  const remoteHome = await detectRemoteHome();
+  if (!remoteHome) {
+    logDebug("scanRemoteAgentTranscripts: remote home not detected");
+    return [];
+  }
 
+  const projectsRoot = vscode.Uri.joinPath(remoteHome, ".cursor", "projects");
   const ignored = new Set(ignoreProjectNames);
   const results: TranscriptScanResult[] = [];
 

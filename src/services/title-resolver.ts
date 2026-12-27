@@ -1,58 +1,45 @@
-import { existsSync } from "node:fs";
-import path from "node:path";
-import { getUserHome } from "../utils/local-path";
-import { SqliteReader, isSqlJsAvailable } from "./sqlite-reader";
+import { resolveGlobalStateDbPath } from "../utils/workspace-resolver";
+import { SqliteReader, isSqliteEngineAvailable } from "./sqlite-reader";
 
-function resolveDbPath(): string | null {
-  const home = getUserHome();
-  let candidates: string[];
-  if (process.platform === "darwin") {
-    candidates = [path.join(home, "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb")];
-  } else if (process.platform === "win32") {
-    const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
-    const localAppData = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
-    candidates = [
-      path.join(appData, "Cursor", "User", "globalStorage", "state.vscdb"),
-      path.join(localAppData, "cursor", "User", "globalStorage", "state.vscdb"),
-      path.join(localAppData, "Cursor", "User", "globalStorage", "state.vscdb"),
-    ];
-  } else {
-    candidates = [
-      path.join(home, ".config", "Cursor", "User", "globalStorage", "state.vscdb"),
-      path.join(home, ".cursor-server", "data", "User", "globalStorage", "state.vscdb"),
-    ];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const titleCache = new Map<string, string | null>();
+let sharedReader: SqliteReader | null = null;
+
+/** Opens a single shared SQLite handle for batch title lookups. */
+export async function withTitleResolverSession<T>(fn: () => Promise<T>): Promise<T> {
+  if (sharedReader || !isSqliteEngineAvailable()) return fn();
+  const dbPath = resolveGlobalStateDbPath();
+  if (!dbPath) return fn();
+  sharedReader = new SqliteReader(dbPath);
+  try {
+    return await fn();
+  } finally {
+    sharedReader.close();
+    sharedReader = null;
   }
-  for (const p of candidates) {
-    if (existsSync(p)) { return p; }
-  }
-  return null;
 }
 
-const titleCache = new Map<string, string | null>();
-
 /**
- * Reads the AI-generated conversation title from Cursor's internal SQLite DB.
- * Returns null when:
- *   - Running in Remote-SSH where the DB doesn't exist
- *   - sql.js WASM is not available
- *   - Session has no title (old conversations)
+ * Reads the AI-generated conversation title from Cursor's internal SQLite DB
+ * using all 3 read-only SQLite backends (`node:sqlite` -> `sqlite3` CLI -> `sql.js`).
  */
 export async function getCursorTitle(sessionId: string): Promise<string | null> {
   const cached = titleCache.get(sessionId);
-  if (cached !== undefined) { return cached; }
+  if (cached !== undefined) return cached;
 
-  if (!isSqlJsAvailable()) {
+  if (!UUID_RE.test(sessionId) || !isSqliteEngineAvailable()) {
     titleCache.set(sessionId, null);
     return null;
   }
 
-  const db = resolveDbPath();
-  if (!db) {
+  const dbPath = resolveGlobalStateDbPath();
+  if (!dbPath) {
     titleCache.set(sessionId, null);
     return null;
   }
 
-  const reader = new SqliteReader(db);
+  const ownReader = !sharedReader;
+  const reader = sharedReader ?? new SqliteReader(dbPath);
   try {
     const raw = await reader.querySingle(
       "SELECT value FROM cursorDiskKV WHERE key=?",
@@ -71,6 +58,6 @@ export async function getCursorTitle(sessionId: string): Promise<string | null> 
     titleCache.set(sessionId, null);
     return null;
   } finally {
-    reader.close();
+    if (ownReader) reader.close();
   }
 }

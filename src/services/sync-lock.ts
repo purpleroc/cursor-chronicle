@@ -2,47 +2,115 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
-// Use os.tmpdir() to avoid permission issues on Windows where os.homedir()
-// may resolve to a protected directory (e.g. C:\Program Files\cursor).
-const LOCK_DIR = path.join(os.tmpdir(), "cursor-chronicle");
-const LOCK_PATH = path.join(LOCK_DIR, "sync.lock");
-const STALE_MS = 5 * 60 * 1000;
+interface LockPayload {
+  pid: number;
+  hostname: string;
+  startedAt: number;
+  updatedAt: number;
+}
 
-/** 使用 wx 标志原子性创建锁文件（文件已存在时失败），避免 TOCTOU 竞争条件。 */
-async function tryCreateLock(): Promise<boolean> {
+const STALE_MS = 5 * 60 * 1000;
+const HEARTBEAT_MS = 60 * 1000;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    await fs.writeFile(LOCK_PATH, String(Date.now()), { flag: "wx" });
+    process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err: unknown) {
+    const code = (err as { code?: string }).code;
+    // EPERM means process exists but belongs to another user
+    return code === "EPERM";
   }
 }
 
-export async function acquireSyncLock(): Promise<boolean> {
-  try {
-    await fs.mkdir(LOCK_DIR, { recursive: true });
+export interface SyncLockHandle {
+  lockPath: string;
+  release: () => Promise<void>;
+}
 
-    if (await tryCreateLock()) return true;
+/**
+ * Acquires a per-repository atomic sync lock inside `<syncDir>/.chronicle/sync.lock`
+ * with PID liveness probing (instant recovery after a crash on the same host)
+ * and background heartbeat renewal (prevents expiry during large multi-GB syncs).
+ */
+export async function acquireSyncLock(syncDir: string): Promise<SyncLockHandle | null> {
+  const lockDir = path.join(syncDir, ".chronicle");
+  const lockPath = path.join(lockDir, "sync.lock");
+  const myHost = os.hostname() || "unknown";
 
-    // 锁已存在，检查是否过期
+  const makePayload = (): string => {
+    const now = Date.now();
+    const payload: LockPayload = {
+      pid: process.pid,
+      hostname: myHost,
+      startedAt: now,
+      updatedAt: now,
+    };
+    return JSON.stringify(payload);
+  };
+
+  const tryCreate = async (): Promise<boolean> => {
     try {
-      const content = await fs.readFile(LOCK_PATH, "utf8");
-      const lockTime = parseInt(content.trim(), 10);
-      if (!isNaN(lockTime) && Date.now() - lockTime < STALE_MS) {
-        return false; // 有效锁，另一个实例正在运行
-      }
-      // 过期锁，删除后重试
-      await fs.unlink(LOCK_PATH).catch(() => {});
+      await fs.writeFile(lockPath, makePayload(), { flag: "wx" });
+      return true;
     } catch {
-      // 锁文件在两次检查之间消失，继续重试
+      return false;
+    }
+  };
+
+  try {
+    await fs.mkdir(lockDir, { recursive: true });
+    let acquired = await tryCreate();
+
+    if (!acquired) {
+      let isStale = false;
+      try {
+        const raw = await fs.readFile(lockPath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<LockPayload>;
+        const ts = parsed.updatedAt ?? parsed.startedAt ?? 0;
+        if (Date.now() - ts >= STALE_MS) {
+          isStale = true;
+        } else if (parsed.hostname === myHost && typeof parsed.pid === "number" && !isProcessAlive(parsed.pid)) {
+          isStale = true;
+        }
+      } catch {
+        // Legacy numeric timestamp or corrupt lock file
+        try {
+          const stat = await fs.stat(lockPath);
+          if (Date.now() - stat.mtimeMs >= STALE_MS) {
+            isStale = true;
+          }
+        } catch {
+          isStale = true;
+        }
+      }
+
+      if (isStale) {
+        await fs.unlink(lockPath).catch(() => {});
+        acquired = await tryCreate();
+      }
     }
 
-    return tryCreateLock();
-  } catch {
-    return false;
-  }
-}
+    if (!acquired) return null;
 
-export async function releaseSyncLock(): Promise<void> {
-  try { await fs.unlink(LOCK_PATH); } catch { /* already released */ }
+    let released = false;
+    const timer = setInterval(() => {
+      if (released) return;
+      void fs.writeFile(lockPath, makePayload(), "utf8").catch(() => {});
+    }, HEARTBEAT_MS);
+    timer.unref?.();
+
+    return {
+      lockPath,
+      release: async () => {
+        if (released) return;
+        released = true;
+        clearInterval(timer);
+        await fs.unlink(lockPath).catch(() => {});
+      },
+    };
+  } catch {
+    return null;
+  }
 }

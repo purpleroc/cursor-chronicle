@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.1.0]
+
+### Multi-Machine & Shared Remote-SSH Lossless Sync
+- Eliminate silent `git push --force`; introduce optimistic push-with-retry and semantic conflict resolution
+- Converge concurrent conversation conflicts deterministically (preserving the richest/newest copy, backing up divergent bodies to `.chronicle/conflict-backups/`, and renaming different-ID filename collisions)
+- Add anti-downgrade guard and Frontmatter v3 (`chronicleRemoteHost`, `chronicleOrigin`) to prevent inferior Remote-SSH JSONL rescans from overwriting richer SQLite transcripts
+- Deterministically rebuild `skills/skills-index.json` from the full `skills/` directory tree across machines; concurrent edits to the same Skill file abort main merge and safely push to `backup/<hostname>-<timestamp>`
+
+### Security & Privacy
+- Keep GitHub PAT completely out of `.git/config` and CLI arguments via `GIT_CONFIG_COUNT` HTTP Basic Auth headers (auto-cleans legacy token URLs)
+- Add outbound secret redaction (`cursorChronicle.sync.redactSecrets`, enabled by default) to mask API keys, PATs, private keys, and Bearer tokens before exporting Markdown
+- Upgrade Settings Webview CSP nonce generation to `crypto.randomBytes(16)`
+
+### Reliability, Runtime Layout & Studio Integration
+- Fix `sync.conversations` / `sync.skills` scope enforcement, single-item `git add`, Remote-SSH `detectRemoteHome()` scanning, Remote-SSH `importSkill`, JSONL `mtime` incremental updates, and `title-resolver` multi-engine SQLite support
+- Respect `autoSync.enabled` on startup (no unrequested network push when auto-sync is disabled)
+- Consolidate local runtime metadata (`index.json`, `sync-state.json`, PID-aware `sync.lock`) into `<syncDir>/.chronicle/` with transparent migration and orphan `local/` merge prompt
+- Unlock sidebar Conversations & Skills views in local-only mode (no GitHub required) and add `Chronicle: Open Chronicle Studio` command
+
+## [1.0.2]
+
+- Support arbitrarily large Cursor `state.vscdb` databases via tiered read-only SQLite backends (`node:sqlite` → `sqlite3` CLI → `sql.js` WASM)
+- Improve project/workspace attribution using `workspaceStorage` index and composer URI inference, fixing misattributed `workspacePath` on JSONL transcripts
+- Prevent duplicate conversation files with index hydration, deterministic ID-suffixed filenames, and idempotent in-place updates
+- Fix frontmatter closing delimiter gluing (`---<!--`) and maintain backward-compatible parsing
+- Add `Chronicle: Deduplicate Local Conversations` command with dry-run preview to safely clean up redundant duplicate copies
+
 ## [1.0.1]
 
 - Fix installing a GitHub skill from the sidebar context menu (`undefined` skill name → "未找到 skill 文件")

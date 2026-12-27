@@ -7,3 +7,6 @@ out
 .DS_Store
 DEV_GUIDE.md
 .cursor/*
+studio/node_modules
+studio/dist
+studio/data
